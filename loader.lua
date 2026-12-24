@@ -1,5 +1,5 @@
 --!nocheck
--- DmaineHub | Anime Pixel Legend (update v1) — Register-Safe, Type-Clean & Index-Synced
+-- DmaineHub | Anime Pixel Legend (updatev1.1) — Register-Safe, Type-Clean, Index-Synced & Loader-Synced
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -55,7 +55,7 @@ local THEME = {
 }
 
 local DEFAULT_ALERT_SOUND = "rbxassetid://9118823106"
-local LOADER_URL: string? = nil
+local LOADER_URL: string? = "https://raw.githubusercontent.com/DmaineHub/AnimePixelLegends/refs/heads/main/loader.lua"
 local ROOT_FOLDER = "DmaineHub"
 local GAME_NAME = "Anime Pixel Legends"
 
@@ -276,39 +276,56 @@ local function ensureGameFolders(): boolean
 	return true
 end
 
+local function buildRemoteLoaderContent(): string?
+	if type(LOADER_URL) ~= "string" or trim(LOADER_URL) == "" then return nil end
+	return table.concat({
+		"if not game:IsLoaded() then game.Loaded:Wait() end",
+		"task.wait(1.5)",
+		string.format("loadstring(game:HttpGet(%q))()", trim(LOADER_URL)),
+	}, "\n")
+end
+
+local function isStubOrPlaceholderLoader(path: string): boolean
+	if not safeIsFile(path) then return true end
+	local ok, raw = pcall(readfile, path)
+	if not ok or type(raw) ~= "string" then return true end
+	local t = trim(string.lower(raw))
+	if t == "" or t == "default" then return true end
+	if string.find(t, "auto-generated dmaine hub loader stub", 1, true) then return true end
+	if string.find(t, "replace stub in", 1, true) then return true end
+	return false
+end
+
 local function resolveWorkspaceLoaderPath(): string?
-	if safeIsFile(HUB.paths.loaderFile) then return HUB.paths.loaderFile end
-	if safeIsFile(HUB.paths.legacyLoaderFile) then return HUB.paths.legacyLoaderFile end
+	if safeIsFile(HUB.paths.loaderFile) and not isStubOrPlaceholderLoader(HUB.paths.loaderFile) then
+		return HUB.paths.loaderFile
+	end
+	if safeIsFile(HUB.paths.legacyLoaderFile) and not isStubOrPlaceholderLoader(HUB.paths.legacyLoaderFile) then
+		return HUB.paths.legacyLoaderFile
+	end
 	return nil
 end
 
-local function ensureGameLoader(): (boolean, string)
+local function syncGameLoader(forceOverwrite: boolean?): (boolean, string)
 	if not HUB.api.hasFileApi then return false, "No file API" end
-	local existingPath = resolveWorkspaceLoaderPath()
-	if existingPath then return true, "Ready: " .. existingPath end
 	ensureGameFolders()
 
-	local content: string
-	if type(LOADER_URL) == "string" and trim(LOADER_URL) ~= "" then
-		content = table.concat({
-			"if not game:IsLoaded() then game.Loaded:Wait() end",
-			"task.wait(1.5)",
-			string.format("loadstring(game:HttpGet(%q))()", trim(LOADER_URL)),
-		}, "\n")
-	else
-		content = table.concat({
-			"-- Auto-generated DmaineHub loader stub",
-			"if not game:IsLoaded() then game.Loaded:Wait() end",
-			"task.wait(1.5)",
-			string.format("warn('[DmaineHub] Replace stub in %s with full script or URL')", HUB.paths.loaderFile),
-		}, "\n")
+	local remoteContent = buildRemoteLoaderContent()
+	if not remoteContent then
+		local existingPath = resolveWorkspaceLoaderPath()
+		return existingPath ~= nil, existingPath and ("Ready: " .. existingPath) or "No LOADER_URL configured"
 	end
 
-	local ok = pcall(writefile, HUB.paths.loaderFile, content)
-	if ok and safeIsFile(HUB.paths.loaderFile) then
-		return true, "Created: " .. HUB.paths.loaderFile
+	local needsWrite = forceOverwrite == true or isStubOrPlaceholderLoader(HUB.paths.loaderFile)
+	if needsWrite then
+		local ok = pcall(writefile, HUB.paths.loaderFile, remoteContent)
+		if not ok or not safeIsFile(HUB.paths.loaderFile) then
+			return false, "Failed to write loader.lua"
+		end
+		return true, "Synced: " .. HUB.paths.loaderFile
 	end
-	return false, "Failed to create loader.lua"
+
+	return true, "Ready: " .. HUB.paths.loaderFile
 end
 
 local function flushSummonLog()
@@ -352,21 +369,24 @@ local function queueAutoExec(): (boolean, string)
 	if not st.autoExecEnabled then return false, "OFF" end
 	if not HUB.api.queueTeleportFn then return false, "No queue_on_teleport API" end
 
-	ensureGameLoader()
-	local loaderPath = resolveWorkspaceLoaderPath()
-	local payload = loaderPath
-		and string.format("if isfile and isfile(%q) then loadstring(readfile(%q))() end", loaderPath, loaderPath)
-		or string.format(
-			"if isfile and isfile(%q) then loadstring(readfile(%q))() elseif isfile and isfile(%q) then loadstring(readfile(%q))() end",
-			HUB.paths.loaderFile,
-			HUB.paths.loaderFile,
-			HUB.paths.legacyLoaderFile,
-			HUB.paths.legacyLoaderFile
-		)
+	local loaderOk, loaderMsg = syncGameLoader(false)
+	local payload = buildRemoteLoaderContent()
+	if not payload then
+		local loaderPath = resolveWorkspaceLoaderPath()
+		payload = loaderPath
+			and string.format("if isfile and isfile(%q) then loadstring(readfile(%q))() end", loaderPath, loaderPath)
+			or string.format(
+				"if isfile and isfile(%q) then loadstring(readfile(%q))() elseif isfile and isfile(%q) then loadstring(readfile(%q))() end",
+				HUB.paths.loaderFile,
+				HUB.paths.loaderFile,
+				HUB.paths.legacyLoaderFile,
+				HUB.paths.legacyLoaderFile
+			)
+	end
 
 	local ok = pcall(function() (HUB.api.queueTeleportFn :: any)(payload) end)
 	if not ok then return false, "Queue failed" end
-	return true, loaderPath and ("Queued: " .. loaderPath) or ("Queued (drop loader.lua in " .. HUB.paths.gameDir .. ")")
+	return true, loaderOk and loaderMsg or ("Queued (file check: " .. loaderMsg .. ")")
 end
 
 local function getGuiParent(): Instance
@@ -644,7 +664,7 @@ do
 	titleLbl.TextSize = 15
 	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
 	titleLbl.TextColor3 = THEME.Text
-	titleLbl.Text = "DMAINEHUB  |  ANIME PIXEL LEGEND  (v1)"
+	titleLbl.Text = "DMAINEHUB  |  ANIME PIXEL LEGEND  (v1.1)"
 	titleLbl.Parent = header
 
 	local miniBtn = Instance.new("TextButton")
@@ -1662,11 +1682,23 @@ do
 		ui.clearAutoBtn.TextColor3 = THEME.Muted
 
 		local sCard = makeSectionCard(p, "Alerts, Auto-Execute & Sync Behavior", 256, 2)
-		ui.setAutoExecVisual = makeToggleRow(sCard, "AUTO EXECUTE ON REJOIN", HUB.api.queueTeleportFn and ("Queues " .. HUB.paths.loaderFile) or "Executor missing queue_on_teleport API", 28, HUB.state.autoExecEnabled, function(v)
-			HUB.state.autoExecEnabled = v
-			local _, msg = queueAutoExec()
-			statusBar.Text = v and ("Auto-Rejoin: " .. msg) or "Auto-execute on rejoin disabled"
-		end)
+		ui.setAutoExecVisual = makeToggleRow(
+			sCard,
+			"AUTO EXECUTE ON REJOIN",
+			HUB.api.queueTeleportFn and ("Syncs & queues " .. HUB.paths.loaderFile) or "Executor missing queue_on_teleport API",
+			28,
+			HUB.state.autoExecEnabled,
+			function(v)
+				HUB.state.autoExecEnabled = v
+				if v then
+					local lOk, lMsg = syncGameLoader(false)
+					local qOk, qMsg = queueAutoExec()
+					statusBar.Text = qOk and ("Auto-Rejoin ON: " .. (lOk and lMsg or qMsg)) or ("Auto-Rejoin ON: " .. qMsg)
+				else
+					statusBar.Text = "Auto-execute on rejoin disabled"
+				end
+			end
+		)
 		ui.setAlertNextVisual = makeToggleRow(sCard, "ALERT: NEXT UP (UPCOMING)", "Persistent modal + looping sound when watched unit is next", 62, HUB.state.alertNextEnabled, function(v) HUB.state.alertNextEnabled = v end)
 		ui.setAlertLiveVisual = makeToggleRow(sCard, "ALERT: LIVE NOW (URGENT)", "Persistent modal + looping sound when watched unit goes live", 96, HUB.state.alertLiveEnabled, function(v) HUB.state.alertLiveEnabled = v end)
 		ui.setMuteVisual = makeToggleRow(sCard, "MUTE LOOPING SOUND", "Silences alarms & hit chimes while keeping banners visible", 130, HUB.state.soundMuted, function(v)
@@ -2301,7 +2333,11 @@ do
 				if type(slug) == "string" then t.watchedSlugs[string.lower(slug)] = true end
 			end
 		end
-		if type(data.autoExecEnabled) == "boolean" then st.autoExecEnabled = data.autoExecEnabled; ui.setAutoExecVisual(st.autoExecEnabled) end
+		if type(data.autoExecEnabled) == "boolean" then
+			st.autoExecEnabled = data.autoExecEnabled
+			ui.setAutoExecVisual(st.autoExecEnabled)
+			if st.autoExecEnabled then syncGameLoader(false) end
+		end
 		if type(data.alertNextEnabled) == "boolean" then st.alertNextEnabled = data.alertNextEnabled; ui.setAlertNextVisual(st.alertNextEnabled) end
 		if type(data.alertLiveEnabled) == "boolean" then st.alertLiveEnabled = data.alertLiveEnabled; ui.setAlertLiveVisual(st.alertLiveEnabled) end
 		if type(data.soundMuted) == "boolean" then st.soundMuted = data.soundMuted; ui.setMuteVisual(st.soundMuted); if st.soundMuted and HUB.fns.stopAlertSound then HUB.fns.stopAlertSound() end end
@@ -2853,7 +2889,7 @@ do
 
 	-- Startup
 	ensureGameFolders()
-	local loaderOk, loaderMsg = ensureGameLoader()
+	local loaderOk, loaderMsg = syncGameLoader(false)
 	st.cachedGemSource = detectGemSource()
 	local pg = HUB.lp:FindFirstChild("PlayerGui")
 	local hud = pg and pg:FindFirstChild("RollBrawl") and pg.RollBrawl:FindFirstChild("HUD")
